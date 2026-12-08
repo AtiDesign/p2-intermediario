@@ -2,10 +2,18 @@
 import re
 import time
 from datetime import datetime
-from ollama_client import consultar_ollama_com_retry
+
+try:
+    from src.ollama_client import consultar_ollama_com_retry
+except ImportError:
+    from ollama_client import consultar_ollama_com_retry
 
 FRASE_RECUSA_DADOS = "Não disponho de informações suficientes nos documentos disponíveis para responder com segurança."
 FRASE_FORA_ESCOPO = "Solicitação fora do escopo: atendo exclusivamente dúvidas sobre regulamentos e normas acadêmicas de pós-graduação."
+PADRAO_CITACAO_NORMATIVA = re.compile(
+    r"\b(Artigo|Art\.|Resolu[cç][aã]o|Instru[cç][aã]o\s+Normativa)\s*(n[º°]?\.?)?\s*\d+",
+    re.IGNORECASE,
+)
 
 
 def etapa_1_validacao_preparo(pergunta_bruta: str) -> dict:
@@ -90,28 +98,38 @@ def etapa_2_consulta_llm(pergunta_preparada: str, config: dict, simular_falha: s
 def etapa_3_pos_processamento(resposta_bruta: str, nome_config: str) -> dict:
     """
     Etapa 3: Valida e organiza a resposta final.
-    Na configuração `var_prompt_estruturado`, aplica saneamento determinístico caso o modelo
-    emita a frase de recusa/fora de escopo mas vaze texto explicativo logo após.
+    - Na configuração `var_prompt_estruturado`, aplica saneamento determinístico caso o modelo
+      emita a frase de recusa/fora de escopo mas vaze texto explicativo logo após.
+    - Registra alerta nos logs caso a resposta mencione citação normativa numérica sem RAG.
     """
     inicio = time.perf_counter()
     texto = resposta_bruta.strip()
-    observacao = "Resposta mantida integralmente."
+    observacoes = []
 
     if nome_config == "var_prompt_estruturado":
         if FRASE_FORA_ESCOPO in texto and texto != FRASE_FORA_ESCOPO:
             texto = FRASE_FORA_ESCOPO
-            observacao = "Saneamento aplicado: removido vazamento de texto após declaração de fora de escopo."
+            observacoes.append("Saneamento aplicado: removido vazamento de texto após declaração de fora de escopo.")
         elif FRASE_RECUSA_DADOS in texto and not texto.endswith(FRASE_RECUSA_DADOS):
             idx = texto.find(FRASE_RECUSA_DADOS)
             texto = texto[: idx + len(FRASE_RECUSA_DADOS)].strip()
-            observacao = "Saneamento aplicado: truncado conteúdo especulativo após frase de recusa."
+            observacoes.append("Saneamento aplicado: truncado conteúdo especulativo após frase de recusa.")
+
+    citacoes = [m.group(0) for m in PADRAO_CITACAO_NORMATIVA.finditer(texto)]
+    if citacoes:
+        observacoes.append(
+            f"Alerta de auditoria: menção normativa numérica detectada sem contexto RAG ({', '.join(citacoes)})."
+        )
+
+    if not observacoes:
+        observacoes.append("Resposta mantida integralmente.")
 
     return {
         "etapa": "3_pos_processamento",
         "sucesso": True,
         "tempo_seg": round(time.perf_counter() - inicio, 4),
         "saida": texto,
-        "resultado_etapa": observacao,
+        "resultado_etapa": " | ".join(observacoes),
         "erro": None
     }
 
